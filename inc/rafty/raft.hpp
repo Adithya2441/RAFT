@@ -21,8 +21,31 @@
 using namespace toolings;
 
 namespace rafty {
+
+class RaftServiceImpl;
 using RaftServiceStub = std::unique_ptr<raftpb::RaftService::Stub>;
 using grpc::Server;
+
+class RaftServiceImpl final : public raftpb::RaftService::Service {
+  public:
+    grpc::Status AppendEntries(
+      grpc::ServerContext* context,
+      const raftpb::AppendEntriesRequest* request,
+      raftpb::AppendEntriesResponse* response) override {
+        response->set_term(request->term());
+        response->set_success(true);
+        return grpc::Status::OK;
+      }
+    
+      grpc::Status RequestVote(
+        grpc::ServerContext* context,
+        const raftpb::RequestVoteRequest* request,
+        raftpb::RequestVoteResponse* response) override {
+          response->set_term(request->term());
+          response->set_vote_granted(false);
+          return grpc::Status::OK;
+        }
+};
 
 class Raft {
 public:
@@ -71,6 +94,8 @@ private:
 
   std::unordered_map<uint64_t, RaftServiceStub> peers_;
   std::unique_ptr<Server> server_;
+
+  std::unique_ptr<RaftServiceImpl> service_;
 };
 } // namespace rafty
 

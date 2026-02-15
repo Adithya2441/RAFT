@@ -1,5 +1,8 @@
 #include "common/utils/rand_gen.hpp"
 #include "rafty/raft.hpp"
+#include "raft.pb.h"
+#include <grpcpp/server_context.h>
+#include <grpcpp/support/status.h>
 #ifdef TRACING
 #include "common/utils/tracing.hpp"
 #endif
