@@ -1,5 +1,5 @@
 #pragma once
-
+#include <vector>
 #include <cstdint>
 #include <functional>
 #include <memory>
@@ -51,12 +51,23 @@ class Raft {
 public:
   Raft(const Config &config, MessageQueue<ApplyResult> &ready);
   ~Raft();
+  uint64_t current_term = 0;
+  int voted_for = -1;
+  enum class Role{Follower, Candidate, Leader };
+  Role role = Role::Follower;
+
+  std::chrono::steady_clock::time_point last_heartbeat_time;
+  std::chrono::milliseconds election_timeout;
+  std::chrono::milliseconds heartbeat_interval_{100};
+
+  std::atomic<bool>running{false};
+  std::thread main_loop_thread;
 
   // WARN: do not modify the signature
   // TODO: implement `run`, `propose` and `get_state`
   void run(); /* lab 1 */
-  ProposalResult propose(const std::string &data); /* lab 1 */
-  State get_state() const; /* lab 2 */
+  ProposalResult propose(const std::string &data); /* lab 2 */
+  State get_state() const; /* lab 1 */
 
   // lab3: sync propose
   ProposalResult propose_sync(const std::string &data);
@@ -75,6 +86,12 @@ private:
   // args: the id of which raft instance the RPC will go to.
   std::unique_ptr<grpc::ClientContext> create_context(uint64_t to) const;
   void apply(const ApplyResult &result);
+  void main_loop();
+  void send_heartbeats_locked();
+  void start_election_locked();
+  void become_follower_locked(uint64_t new_term);
+  void become_leader_locked();
+
 
 protected:
   // WARN: do not modify `mtx` and `logger`.
