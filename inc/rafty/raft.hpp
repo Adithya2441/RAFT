@@ -22,29 +22,27 @@ using namespace toolings;
 
 namespace rafty {
 
+class Raft;
 class RaftServiceImpl;
 using RaftServiceStub = std::unique_ptr<raftpb::RaftService::Stub>;
 using grpc::Server;
 
 class RaftServiceImpl final : public raftpb::RaftService::Service {
   public:
+    explicit RaftServiceImpl(Raft* raft) : raft_(raft) {}
+    
     grpc::Status AppendEntries(
       grpc::ServerContext* context,
       const raftpb::AppendEntriesRequest* request,
-      raftpb::AppendEntriesResponse* response) override {
-        response->set_term(request->term());
-        response->set_success(true);
-        return grpc::Status::OK;
-      }
+      raftpb::AppendEntriesResponse* response) override;
     
       grpc::Status RequestVote(
         grpc::ServerContext* context,
         const raftpb::RequestVoteRequest* request,
-        raftpb::RequestVoteResponse* response) override {
-          response->set_term(request->term());
-          response->set_vote_granted(false);
-          return grpc::Status::OK;
-        }
+        raftpb::RequestVoteResponse* response) override;
+
+  private:
+    Raft* raft_;
 };
 
 class Raft {
@@ -82,6 +80,7 @@ public:
 private:
   // WARN: do not modify `create_context` and `apply`.
 
+  friend class RaftServiceImpl;
   // invoke `create_context` when creating context for rpc call.
   // args: the id of which raft instance the RPC will go to.
   std::unique_ptr<grpc::ClientContext> create_context(uint64_t to) const;
