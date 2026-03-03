@@ -34,6 +34,11 @@ Raft::Raft(const Config &config, MessageQueue<ApplyResult> &ready)
   last_heartbeat_time = steady_clock::now();
 
   running = false;
+
+  log_.clear();
+  log_.push_back(LogEntry{}); 
+  commit_index_ = 0;
+  last_applied_ = 0;
 }
 
 Raft::~Raft() { 
@@ -70,7 +75,6 @@ void Raft::main_loop(){
         if (now - last_heartbeat_time >= heartbeat_interval_){
           send_heartbeats_locked();
           last_heartbeat_time = now;
-
         } 
       }else {
         if (now - last_heartbeat_time >= election_timeout){
@@ -79,6 +83,106 @@ void Raft::main_loop(){
       }
     }
     std::this_thread::sleep_for(std::chrono::milliseconds(10));
+  }
+}
+
+void Raft::send_append_entries_to_peer(uint64_t peer_id) {
+  std::unique_lock<std::mutex> lk(mtx);
+
+  if (role != Role::Leader) return;
+
+  uint64_t nextIndex = 1;
+  if (next_index_.count(peer_id)) nextIndex = next_index_[peer_id];
+  else {
+    nextIndex = log_.size();
+    next_index_[peer_id] = nextIndex;
+    match_index_[peer_id] = 0;
+  }
+
+  uint64_t prev_log_index = 0;
+  uint64_t prev_log_term = 0;
+
+  if (nextIndex == 0) nextIndex = 1;
+  if (nextIndex > 1) {
+    prev_log_index = nextIndex - 1;
+    if (prev_log_index < log_.size()) {
+      prev_log_term = log_[prev_log_index].term;
+    } else {
+      prev_log_term = 0;
+    }
+  } else {
+    prev_log_index = 0;
+    prev_log_term = 0;
+  }
+
+  raftpb::AppendEntriesRequest req;
+  req.set_term(current_term);
+  req.set_leader_id(id);
+  req.set_prev_log_index(prev_log_index);
+  req.set_prev_log_term(prev_log_term);
+  req.set_leader_commit(commit_index_);
+
+  for (uint64_t i = nextIndex; i < log_.size(); ++i) {
+    auto *entry = req.add_entries();
+    entry->set_term(log_[i].term);
+    entry->set_data(log_[i].data);
+  }
+
+  auto ctx = create_context(peer_id);
+  lk.unlock(); 
+
+  raftpb::AppendEntriesResponse resp;
+  grpc::Status status = peers_[peer_id]->AppendEntries(ctx.get(), req, &resp);
+
+  lk.lock();
+  if (!status.ok()) {
+   
+    return;
+  }
+
+  if (resp.term() > current_term) {
+    become_follower_locked(resp.term());
+    return;
+  }
+
+  if (resp.success()) {
+    uint64_t sent_count = req.entries_size();
+    uint64_t new_match = prev_log_index + sent_count;
+    if (new_match > match_index_[peer_id]) {
+      match_index_[peer_id] = new_match;
+      next_index_[peer_id] = new_match + 1;
+    }
+
+    if (role == Role::Leader) {
+        std::vector<uint64_t> match_idxs;
+        for (const auto &p : peers_) {
+            match_idxs.push_back(match_index_[p.first]);
+        }
+        match_idxs.push_back(log_.size() - 1);
+
+        std::sort(match_idxs.begin(), match_idxs.end());
+        
+        uint64_t N = match_idxs[(match_idxs.size() - 1) / 2];
+
+        if (N > commit_index_ && log_[N].term == current_term) {
+            uint64_t old_commit = commit_index_;
+            commit_index_ = N;
+            for (uint64_t i = old_commit + 1; i <= commit_index_; ++i) {
+                ApplyResult ar;
+                ar.valid = true;
+                ar.index = i;
+                ar.data = log_[i].data;
+                this->apply(ar);
+                last_applied_ = i;
+            }
+        }
+    }
+  } else {
+    if (next_index_.count(peer_id) && next_index_[peer_id] > 1) {
+      next_index_[peer_id] = next_index_[peer_id] - 1;
+    } else {
+      next_index_[peer_id] = 1;
+    }
   }
 }
 
@@ -91,34 +195,16 @@ void Raft::send_heartbeats_locked(){
     peer_ids.push_back(p.first);
   }
 
- 
   for(uint64_t peer_id : peer_ids){
     
     std::thread([this, peer_id, term, leader_id]() {
-        
-        auto ctx = create_context(peer_id);
-        
-        raftpb::AppendEntriesRequest req;
-        raftpb::AppendEntriesResponse resp;
-
-        req.set_term(term);
-        req.set_leader_id(leader_id);
-        req.set_prev_log_index(0);
-        req.set_prev_log_term(0);
-        req.set_leader_commit(0);
-
-        auto& stub = peers_[peer_id]; 
-        
-        grpc::Status status = stub->AppendEntries(ctx.get(), req, &resp);
-
-        if(status.ok()){
-            std::lock_guard<std::mutex> lk(mtx);
-            // Check if we need to step down
-            if(resp.term() > current_term){
-                become_follower_locked(resp.term());
-            }
+        {
+          std::lock_guard<std::mutex> lk(this->mtx);
+          if (this->role != Role::Leader) return;
+          if (this->current_term != term) return;
         }
-    }).detach(); // Detach so it runs independently
+        this->send_append_entries_to_peer(peer_id);
+    }).detach();
   }
 }
 
@@ -144,8 +230,8 @@ void Raft::start_election_locked(){
     peer_ids.push_back(p.first);
   }
 
-  uint64_t last_log_index = 0;
-  uint64_t last_log_term = 0;
+  uint64_t last_log_index = log_.size() - 1;
+  uint64_t last_log_term = log_[last_log_index].term;
 
   for(uint64_t peer_id : peer_ids){
     std::thread([this, peer_id, this_term, last_log_index, last_log_term, votes]() {
@@ -198,6 +284,11 @@ void Raft::become_leader_locked(){
   role = Role::Leader;
   last_heartbeat_time = std::chrono::steady_clock::now();
 
+  uint64_t last_log_index = log_.size() > 0 ? (log_.size() - 1) : 0;
+  for (const auto &p : peers_) {
+    next_index_[p.first] = last_log_index + 1;
+    match_index_[p.first] = 0;
+  }
 }
 
 State Raft::get_state() const {
@@ -211,14 +302,46 @@ State Raft::get_state() const {
 }
 
 ProposalResult Raft::propose(const std::string &data) {
-  // TODO: lab 2
+  std::lock_guard<std::mutex> lk(mtx);
+
+  ProposalResult res;
+  res.term = current_term;
+  res.index = 0;
+  res.is_leader = (role == Role::Leader);
+
+  if (!res.is_leader) {
+    return res;
+  }
+
+  LogEntry e;
+  e.term = current_term;
+  e.data = data;
+  log_.push_back(e);
+  uint64_t new_index = log_.size() - 1; 
+  res.index = new_index;
+  res.term = current_term;
+  res.is_leader = true;
+
+  match_index_[id] = new_index;
+  next_index_[id] = new_index + 1;
+
+  std::vector<uint64_t> peer_ids;
+  for (const auto &p : peers_) peer_ids.push_back(p.first);
+
+  for (uint64_t peer_id : peer_ids) {
+    std::thread([this, peer_id]() {
+        this->send_append_entries_to_peer(peer_id);
+    }).detach();
+  }
+
+  return res;
 }
 
 ProposalResult Raft::propose_sync(const std::string &data) {
   // TODO: lab 3
 }
 
-// TODO: add more functions if desired.
+
 grpc::Status RaftServiceImpl::AppendEntries(
     grpc::ServerContext* context,
     const raftpb::AppendEntriesRequest* request,
@@ -232,17 +355,57 @@ grpc::Status RaftServiceImpl::AppendEntries(
     return grpc::Status::OK;
   }
 
-  // if (request->term() > raft_->current_term) {
-  //   raft_->become_follower_locked(request->term());
-  // }
-
-  if (request->term() >= raft_->current_term) {
-    if (raft_->role != Raft::Role::Follower || request->term() > raft_->current_term) {
-        raft_->become_follower_locked(request->term());
-    }
+  if (request->term() > raft_->current_term || raft_->role != Raft::Role::Follower) {
+    raft_->become_follower_locked(request->term());
   }
 
   raft_->last_heartbeat_time = std::chrono::steady_clock::now();
+
+  uint64_t prev_index = request->prev_log_index();
+  uint64_t prev_term = request->prev_log_term();
+
+  if (prev_index >= raft_->log_.size()) {
+    response->set_term(raft_->current_term);
+    response->set_success(false);
+    return grpc::Status::OK;
+  }
+
+  if (prev_index > 0) {
+    if (raft_->log_.size() <= prev_index || raft_->log_[prev_index].term != prev_term) {
+      response->set_term(raft_->current_term);
+      response->set_success(false);
+      return grpc::Status::OK;
+    }
+  }
+
+  auto entries_size = request->entries_size();
+  for (int i = 0; i < entries_size; ++i) {
+    const auto &entry = request->entries(i);
+    uint64_t target_index = prev_index + 1 + i;
+
+    if (target_index < raft_->log_.size() && raft_->log_[target_index].term != entry.term()) {
+      raft_->log_.resize(target_index);
+    }
+    if (target_index >= raft_->log_.size()) {
+      raft_->log_.push_back({entry.term(), entry.data()});
+    }
+  }
+  uint64_t leader_commit = request->leader_commit();
+
+  if (leader_commit > raft_->commit_index_) {
+    uint64_t new_commit = std::min(leader_commit, static_cast<uint64_t>(raft_->log_.size() - 1));
+    uint64_t old_commit = raft_->commit_index_;
+    raft_->commit_index_ = new_commit;
+  
+    for (uint64_t idx = old_commit + 1; idx <= raft_->commit_index_; ++idx) {
+      ApplyResult ar;
+      ar.valid = true;
+      ar.index = idx;
+      ar.data = raft_->log_[idx].data;
+      raft_->apply(ar);
+      raft_->last_applied_ = idx;
+    }
+  }
 
   response->set_term(raft_->current_term);
   response->set_success(true);
@@ -253,7 +416,7 @@ grpc::Status RaftServiceImpl::RequestVote(
     grpc::ServerContext* context,
     const raftpb::RequestVoteRequest* request,
     raftpb::RequestVoteResponse* response) {
-
+      
   std::lock_guard<std::mutex> lk(raft_->mtx);
 
   if (request->term() < raft_->current_term) {
@@ -266,18 +429,21 @@ grpc::Status RaftServiceImpl::RequestVote(
     raft_->become_follower_locked(request->term());
   }
 
-  bool can_vote =
-      (raft_->voted_for == -1 ||
-       raft_->voted_for == static_cast<int>(request->candidate_id()));
+uint64_t last_log_index = raft_->log_.size() - 1;
+uint64_t last_log_term = raft_->log_[last_log_index].term;
 
-  if (can_vote) {
+bool log_ok = (request->last_log_term() > last_log_term) ||
+              (request->last_log_term() == last_log_term && request->last_log_index() >= last_log_index);
+
+bool can_vote = (raft_->voted_for == -1 || raft_->voted_for == static_cast<int>(request->candidate_id()));
+
+if (can_vote && log_ok) {
     raft_->voted_for = static_cast<int>(request->candidate_id());
     raft_->last_heartbeat_time = std::chrono::steady_clock::now();
     response->set_vote_granted(true);
-  } else {
+} else {
     response->set_vote_granted(false);
-  }
-
+}
   response->set_term(raft_->current_term);
   return grpc::Status::OK;
 }

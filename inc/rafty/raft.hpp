@@ -5,6 +5,7 @@
 #include <memory>
 #include <mutex>
 #include <string>
+#include <map>
 #include <unordered_map>
 
 #include <grpcpp/grpcpp.h>
@@ -112,6 +113,19 @@ private:
   std::unique_ptr<Server> server_;
 
   std::unique_ptr<RaftServiceImpl> service_;
+
+struct LogEntry {
+  uint64_t term = 0;
+  std::string data;
+};
+
+std::vector<LogEntry> log_; 
+uint64_t commit_index_ = 0; 
+uint64_t last_applied_ = 0; 
+std::unordered_map<uint64_t, uint64_t> next_index_;  
+std::unordered_map<uint64_t, uint64_t> match_index_; 
+
+void send_append_entries_to_peer(uint64_t peer_id);
 };
 } // namespace rafty
 
