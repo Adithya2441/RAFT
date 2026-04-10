@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstdint>
+#include <future>
 #include <mutex>
 #include <string>
 #include <unordered_map>
@@ -15,14 +16,9 @@ namespace kv {
 
 class KvServer : public kvpb::KvService::Service {
 public:
-  explicit KvServer(rafty::Raft &raft) : raft_(raft) {
-    // TODO (lab 3): initialize your data structures here.
-    // You may want to start background threads, set up condition variables, etc.
-  }
+  explicit KvServer(rafty::Raft &raft) : raft_(raft) {}
 
-  ~KvServer() {
-    // TODO (lab 3): clean up any background threads.
-  }
+  ~KvServer() = default;
 
   // -----------------------------------------------------------------
   // on_apply is called by the node wrapper each time Raft commits a
@@ -36,57 +32,232 @@ public:
   //   4. Notify the waiting RPC handler that its operation has committed
   // -----------------------------------------------------------------
   void on_apply(const rafty::ApplyResult &result) {
-    // TODO (lab 3): implement this.
-    (void)result;
-  }
+    if (!result.valid) return;
 
-  // -----------------------------------------------------------------
-  // gRPC handlers for client operations.
-  //
-  // Each handler should:
-  //   1. Check if this node is the Raft leader (if not, return KV_NOTLEADER)
-  //   2. Serialize the operation into a string
-  //   3. Call raft_.propose(serialized_op) to submit to Raft
-  //   4. Wait for on_apply() to process the committed entry at the
-  //      returned index
-  //   5. Return the result to the client
-  //
-  // Use RIFL (client_id + seq_num) to detect and handle duplicate
-  // requests, just like Lab 0b.
-  // -----------------------------------------------------------------
+    Op op;
+    try {
+      op = deserialize(result.data);
+    } catch (...) {
+      return;
+    }
+
+    std::string value_result;
+    kvpb::KvStatus status = kvpb::KV_SUCCESS;
+
+    {
+      std::lock_guard<std::mutex> lk(store_mtx_);
+
+      // check if we already applied this request (RIFL duplicate detection)
+      auto it = client_cache_.find(op.client_id);
+      if (it != client_cache_.end() && it->second.seq_num == op.seq_num) {
+        value_result = it->second.value;
+        status = it->second.status;
+      } else {
+        switch (op.type) {
+          case OP_PUT:
+            store_[op.key] = op.value;
+            break;
+          case OP_GET: {
+            auto kit = store_.find(op.key);
+            value_result = (kit != store_.end()) ? kit->second : "";
+            break;
+          }
+          case OP_APPEND:
+            store_[op.key] += op.value;
+            break;
+          default:
+            status = kvpb::KV_TIMEOUT;
+            break;
+        }
+        client_cache_[op.client_id] = {op.seq_num, value_result, status};
+      }
+    }
+
+    // notify the RPC handler waiting on this log index
+    {
+      std::lock_guard<std::mutex> lk(pending_mtx_);
+      auto pit = pending_.find(result.index);
+      if (pit != pending_.end()) {
+        pit->second.set_value({value_result, status, op.client_id, op.seq_num});
+        pending_.erase(pit);
+      }
+    }
+  }
 
   grpc::Status Put(grpc::ServerContext *context,
                    const kvpb::PutRequest *request,
                    kvpb::KvResponse *response) override {
-    // TODO (lab 3): implement
     (void)context;
-    (void)request;
-    response->set_status(kvpb::KV_TIMEOUT);
+
+    // return cached result if this request was already applied
+    {
+      std::lock_guard<std::mutex> lk(store_mtx_);
+      auto it = client_cache_.find(request->client_id());
+      if (it != client_cache_.end() && it->second.seq_num == request->seq_num()) {
+        response->set_status(it->second.status);
+        return grpc::Status::OK;
+      }
+    }
+
+    std::string unused;
+    response->set_status(propose_and_wait(
+        serialize(OP_PUT, request->client_id(), request->seq_num(),
+                  request->key(), request->value()),
+        request->client_id(), request->seq_num(), unused));
     return grpc::Status::OK;
   }
 
   grpc::Status Get(grpc::ServerContext *context,
                    const kvpb::GetRequest *request,
                    kvpb::GetResponse *response) override {
-    // TODO (lab 3): implement
     (void)context;
-    (void)request;
-    response->set_status(kvpb::KV_TIMEOUT);
+
+    // route Get through Raft as well to prevent stale reads
+    {
+      std::lock_guard<std::mutex> lk(store_mtx_);
+      auto it = client_cache_.find(request->client_id());
+      if (it != client_cache_.end() && it->second.seq_num == request->seq_num()) {
+        response->set_status(it->second.status);
+        response->set_value(it->second.value);
+        return grpc::Status::OK;
+      }
+    }
+
+    std::string value;
+    auto s = propose_and_wait(
+        serialize(OP_GET, request->client_id(), request->seq_num(),
+                  request->key(), ""),
+        request->client_id(), request->seq_num(), value);
+    response->set_status(s);
+    if (s == kvpb::KV_SUCCESS)
+      response->set_value(value);
     return grpc::Status::OK;
   }
 
   grpc::Status Append(grpc::ServerContext *context,
                       const kvpb::AppendRequest *request,
                       kvpb::KvResponse *response) override {
-    // TODO (lab 3): implement
     (void)context;
-    (void)request;
-    response->set_status(kvpb::KV_TIMEOUT);
+
+    {
+      std::lock_guard<std::mutex> lk(store_mtx_);
+      auto it = client_cache_.find(request->client_id());
+      if (it != client_cache_.end() && it->second.seq_num == request->seq_num()) {
+        response->set_status(it->second.status);
+        return grpc::Status::OK;
+      }
+    }
+
+    std::string unused;
+    response->set_status(propose_and_wait(
+        serialize(OP_APPEND, request->client_id(), request->seq_num(),
+                  request->key(), request->value()),
+        request->client_id(), request->seq_num(), unused));
     return grpc::Status::OK;
   }
 
 private:
-  rafty::Raft &raft_;
+  // op type chars used in serialization
+  static constexpr char OP_PUT    = 'P';
+  static constexpr char OP_GET    = 'G';
+  static constexpr char OP_APPEND = 'A';
+  static constexpr char SEP       = '\x01';
+
+  struct Op {
+    char type{};
+    uint64_t client_id{};
+    uint64_t seq_num{};
+    std::string key;
+    std::string value;
+  };
+
+  // serialize op into a string to pass to raft_.propose()
+  // format: type|client_id|seq_num|key_len|key|val_len|val
+  // using length-prefixed key/val so they can contain any bytes
+  static std::string serialize(char type, uint64_t client_id, uint64_t seq_num,
+                                const std::string &key, const std::string &val) {
+    std::string s;
+    s += type; s += SEP;
+    s += std::to_string(client_id); s += SEP;
+    s += std::to_string(seq_num); s += SEP;
+    s += std::to_string(key.size()); s += SEP;
+    s += key; s += SEP;
+    s += std::to_string(val.size()); s += SEP;
+    s += val;
+    return s;
+  }
+
+  static Op deserialize(const std::string &data) {
+    Op op;
+    size_t pos = 0;
+
+    op.type = data[pos++];
+    pos++; // skip SEP
+
+    auto next_u64 = [&]() -> uint64_t {
+      size_t end = data.find(SEP, pos);
+      uint64_t v = std::stoull(data.substr(pos, end - pos));
+      pos = end + 1;
+      return v;
+    };
+
+    op.client_id = next_u64();
+    op.seq_num = next_u64();
+
+    size_t klen = (size_t)next_u64();
+    op.key = data.substr(pos, klen);
+    pos += klen + 1;
+
+    size_t vlen = (size_t)next_u64();
+    op.value = data.substr(pos, vlen);
+
+    return op;
+  }
+
+  // result passed from on_apply() to the waiting RPC handler
+  struct ApplyOutcome {
+    std::string value;
+    kvpb::KvStatus status{kvpb::KV_SUCCESS};
+    uint64_t client_id{0};
+    uint64_t seq_num{0};
+  };
+
+  // per-client RIFL cache entry
+  struct CachedResult {
+    uint64_t seq_num{0};
+    std::string value;
+    kvpb::KvStatus status{kvpb::KV_SUCCESS};
+  };
+
+  kvpb::KvStatus propose_and_wait(const std::string &data,
+                                   uint64_t client_id, uint64_t seq_num,
+                                   std::string &out_value) {
+    auto proposal = raft_.propose(data);
+    if (!proposal.is_leader)
+      return kvpb::KV_NOTLEADER;
+
+    std::promise<ApplyOutcome> p;
+    auto fut = p.get_future();
+    {
+      std::lock_guard<std::mutex> lk(pending_mtx_);
+      pending_.emplace(proposal.index, std::move(p));
+    }
+
+    if (fut.wait_for(std::chrono::seconds(2)) == std::future_status::timeout) {
+      std::lock_guard<std::mutex> lk(pending_mtx_);
+      pending_.erase(proposal.index);
+      return kvpb::KV_TIMEOUT;
+    }
+
+    auto outcome = fut.get();
+
+    // if this slot was taken by a different entry (leadership changed), retry
+    if (outcome.client_id != client_id || outcome.seq_num != seq_num)
+      return kvpb::KV_TIMEOUT;
+
+    out_value = outcome.value;
+    return outcome.status;
+  }
 
   // TODO (lab 3): add your state here. Consider:
   //
@@ -103,6 +274,15 @@ private:
   //   and applied via on_apply().
   //
   // - std::mutex for protecting shared state.
+
+  rafty::Raft &raft_;
+
+  std::mutex store_mtx_;
+  std::unordered_map<std::string, std::string> store_;
+  std::unordered_map<uint64_t, CachedResult> client_cache_;
+
+  std::mutex pending_mtx_;
+  std::unordered_map<uint64_t, std::promise<ApplyOutcome>> pending_;
 };
 
 } // namespace kv
