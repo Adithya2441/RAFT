@@ -14,21 +14,25 @@ using grpc::ServerContext;
 using grpc::experimental::ClientInterceptorFactoryInterface;
 using grpc::experimental::CreateCustomChannelWithInterceptors;
 
+static inline int64_t steady_now_ns() {
+  return std::chrono::duration_cast<std::chrono::nanoseconds>(
+             std::chrono::steady_clock::now().time_since_epoch())
+      .count();
+}
+
 Raft::Raft(const Config &config, MessageQueue<ApplyResult> &ready)
     : logger(utils::logger::get_logger(config.id)), id(config.id), listening_addr(config.addr),
       peer_addrs(config.peer_addrs), dead(false), ready_queue(ready)
-  // TODO: add more field if desired
 {
-  // TODO: finish it
   current_term = 0;
   voted_for = -1;
   role = Role::Follower;
 
   using namespace std::chrono;
-  heartbeat_interval_= milliseconds(100);
+  heartbeat_interval_ = milliseconds(50);
 
   uint64_t base = 300;
-  uint64_t jitter = (config.id% 4) * 75;
+  uint64_t jitter = (config.id % 4) * 75;
   election_timeout = milliseconds(base + jitter);
 
   last_heartbeat_time = steady_clock::now();
@@ -41,27 +45,84 @@ Raft::Raft(const Config &config, MessageQueue<ApplyResult> &ready)
   last_applied_ = 0;
 }
 
-Raft::~Raft() { 
-  running = false; // Signal threads to stop
+Raft::~Raft() {
+  dead.store(true);
+  running = false;
+
+  // wake replication threads
+  for (auto &[pid, rep] : replicators_) {
+    {
+      std::lock_guard<std::mutex> lk(rep->mu);
+      rep->has_work = true;
+    }
+    rep->cv.notify_one();
+  }
+  for (auto &[pid, rep] : replicators_) {
+    if (rep->thread.joinable()) rep->thread.join();
+  }
+
   if (main_loop_thread.joinable()) {
     main_loop_thread.join();
   }
-  this->stop_server(); 
+  this->stop_server();
 }
 
 void Raft::run() {
-  // TODO: kick off the raft instance
-  // Note: this function should be non-blocking
-  // lab 1
   std::lock_guard<std::mutex> lk(mtx);
-  if(running){
-    return;
-  }
+  if (running) return;
   running = true;
 
   last_heartbeat_time = std::chrono::steady_clock::now();
 
-  main_loop_thread =std::thread([this]() {this->main_loop(); });
+  // spawn one replication thread per peer
+  for (const auto &[peer_id, _] : peer_addrs) {
+    auto rep = std::make_unique<PeerReplicator>();
+    uint64_t pid = peer_id;
+    rep->thread = std::thread([this, pid]() { replication_loop(pid); });
+    replicators_[peer_id] = std::move(rep);
+  }
+
+  main_loop_thread = std::thread([this]() { this->main_loop(); });
+}
+
+// Replication loop for one peer. Waits on CV; when woken, sends ONE
+// AppendEntries RPC. That RPC picks up whatever's in the log at that time,
+// naturally batching concurrent proposes.
+void Raft::replication_loop(uint64_t peer_id) {
+  while (!is_dead() && running.load()) {
+    {
+      auto &rep = *replicators_[peer_id];
+      std::unique_lock<std::mutex> lk(rep.mu);
+      rep.cv.wait(lk, [&] {
+        return rep.has_work || is_dead() || !running.load();
+      });
+      if (is_dead() || !running.load()) break;
+      rep.has_work = false;
+    }
+
+    // only send if we are the leader
+    {
+      std::lock_guard<std::mutex> lk(mtx);
+      if (role != Role::Leader) continue;
+    }
+
+    send_append_entries_to_peer(peer_id);
+  }
+}
+
+void Raft::wake_replicators() {
+  for (auto &[pid, rep] : replicators_) {
+    {
+      std::lock_guard<std::mutex> lk(rep->mu);
+      rep->has_work = true;
+    }
+    rep->cv.notify_one();
+  }
+}
+
+bool Raft::has_read_lease() const {
+  int64_t expiry = lease_expiry_ns_.load(std::memory_order_acquire);
+  return expiry > 0 && steady_now_ns() < expiry;
 }
 
 void Raft::main_loop(){
@@ -70,14 +131,20 @@ void Raft::main_loop(){
   while (!dead && running){
     {
       std::unique_lock<std::mutex> lk(mtx);
-      auto now =steady_clock::now();
-      if(role == Role::Leader){
-        if (now - last_heartbeat_time >= heartbeat_interval_){
+      auto now = steady_clock::now();
+      if (role == Role::Leader) {
+        // Partitioned-leader detection: step down if no majority ack in 400ms.
+        int64_t last_ack = last_majority_ack_ns_.load(std::memory_order_acquire);
+        int64_t now_ns = duration_cast<nanoseconds>(now.time_since_epoch()).count();
+        if (last_ack > 0 && (now_ns - last_ack) >
+            nanoseconds(milliseconds(400)).count()) {
+          become_follower_locked(current_term);
+        } else if (now - last_heartbeat_time >= heartbeat_interval_) {
           send_heartbeats_locked();
           last_heartbeat_time = now;
-        } 
-      }else {
-        if (now - last_heartbeat_time >= election_timeout){
+        }
+      } else {
+        if (now - last_heartbeat_time >= election_timeout) {
           start_election_locked();
         }
       }
@@ -107,12 +174,7 @@ void Raft::send_append_entries_to_peer(uint64_t peer_id) {
     prev_log_index = nextIndex - 1;
     if (prev_log_index < log_.size()) {
       prev_log_term = log_[prev_log_index].term;
-    } else {
-      prev_log_term = 0;
     }
-  } else {
-    prev_log_index = 0;
-    prev_log_term = 0;
   }
 
   raftpb::AppendEntriesRequest req;
@@ -129,16 +191,13 @@ void Raft::send_append_entries_to_peer(uint64_t peer_id) {
   }
 
   auto ctx = create_context(peer_id);
-  lk.unlock(); 
+  lk.unlock();
 
   raftpb::AppendEntriesResponse resp;
   grpc::Status status = peers_[peer_id]->AppendEntries(ctx.get(), req, &resp);
 
   lk.lock();
-  if (!status.ok()) {
-   
-    return;
-  }
+  if (!status.ok()) return;
 
   if (resp.term() > current_term) {
     become_follower_locked(resp.term());
@@ -154,57 +213,63 @@ void Raft::send_append_entries_to_peer(uint64_t peer_id) {
     }
 
     if (role == Role::Leader) {
-        std::vector<uint64_t> match_idxs;
-        for (const auto &p : peers_) {
-            match_idxs.push_back(match_index_[p.first]);
-        }
-        match_idxs.push_back(log_.size() - 1);
+      std::vector<uint64_t> match_idxs;
+      for (const auto &p : peers_) {
+        match_idxs.push_back(match_index_[p.first]);
+      }
+      match_idxs.push_back(log_.size() - 1);
+      std::sort(match_idxs.begin(), match_idxs.end());
 
-        std::sort(match_idxs.begin(), match_idxs.end());
-        
-        uint64_t N = match_idxs[(match_idxs.size() - 1) / 2];
+      uint64_t N = match_idxs[(match_idxs.size() - 1) / 2];
 
-        if (N > commit_index_ && log_[N].term == current_term) {
-            uint64_t old_commit = commit_index_;
-            commit_index_ = N;
-            for (uint64_t i = old_commit + 1; i <= commit_index_; ++i) {
-                ApplyResult ar;
-                ar.valid = true;
-                ar.index = i;
-                ar.data = log_[i].data;
-                this->apply(ar);
-                last_applied_ = i;
-            }
+      if (N > commit_index_ && log_[N].term == current_term) {
+        uint64_t old_commit = commit_index_;
+        commit_index_ = N;
+
+        // record majority ack for partitioned-leader detection
+        last_majority_ack_ns_.store(steady_now_ns(), std::memory_order_release);
+
+        // collect entries, release lock before blocking enqueue
+        std::vector<ApplyResult> to_apply;
+        for (uint64_t i = old_commit + 1; i <= commit_index_; ++i) {
+          ApplyResult ar;
+          ar.valid = true;
+          ar.index = i;
+          ar.data = log_[i].data;
+          last_applied_ = i;
+          to_apply.push_back(std::move(ar));
         }
+        lk.unlock();
+        for (auto &ar : to_apply) this->apply(ar);
+        return;
+      }
     }
+
+    // there might be more to send; wake ourselves so the next iteration picks it up
+    // (helps when follower was behind and we only sent a prefix)
   } else {
     if (next_index_.count(peer_id) && next_index_[peer_id] > 1) {
-      next_index_[peer_id] = next_index_[peer_id] - 1;
+      next_index_[peer_id]--;
     } else {
       next_index_[peer_id] = 1;
+    }
+    // immediate retry: wake this peer's replicator
+    auto rit = replicators_.find(peer_id);
+    if (rit != replicators_.end()) {
+      std::lock_guard<std::mutex> rlk(rit->second->mu);
+      rit->second->has_work = true;
+      rit->second->cv.notify_one();
     }
   }
 }
 
 void Raft::send_heartbeats_locked(){
-  uint64_t term = current_term;
-  uint64_t leader_id = id;
-
-  std::vector<uint64_t> peer_ids;
-  for(const auto &p : peers_){
-    peer_ids.push_back(p.first);
-  }
-
-  for(uint64_t peer_id : peer_ids){
-    
-    std::thread([this, peer_id, term, leader_id]() {
-        {
-          std::lock_guard<std::mutex> lk(this->mtx);
-          if (this->role != Role::Leader) return;
-          if (this->current_term != term) return;
-        }
-        this->send_append_entries_to_peer(peer_id);
-    }).detach();
+  // wake all replication threads — they will each send one AppendEntries
+  // (with or without new entries), acting as heartbeats + replication.
+  for (auto &[pid, rep] : replicators_) {
+    std::lock_guard<std::mutex> lk(rep->mu);
+    rep->has_work = true;
+    rep->cv.notify_one();
   }
 }
 
@@ -278,11 +343,15 @@ void Raft::become_follower_locked(uint64_t new_term) {
   role = Role::Follower;
   voted_for = -1;
   last_heartbeat_time = std::chrono::steady_clock::now();
+  lease_expiry_ns_.store(0, std::memory_order_release);
 }
 
 void Raft::become_leader_locked(){
   role = Role::Leader;
   last_heartbeat_time = std::chrono::steady_clock::now();
+
+  // seed so we don't immediately step down
+  last_majority_ack_ns_.store(steady_now_ns(), std::memory_order_release);
 
   uint64_t last_log_index = log_.size() > 0 ? (log_.size() - 1) : 0;
   for (const auto &p : peers_) {
@@ -292,13 +361,11 @@ void Raft::become_leader_locked(){
 }
 
 State Raft::get_state() const {
-  // TODO: lab 1
   std::lock_guard<std::mutex> lk(mtx);
   State s;
   s.term = current_term;
   s.is_leader = (role == Role::Leader);
   return s;
-
 }
 
 ProposalResult Raft::propose(const std::string &data) {
@@ -325,20 +392,17 @@ ProposalResult Raft::propose(const std::string &data) {
   match_index_[id] = new_index;
   next_index_[id] = new_index + 1;
 
-  std::vector<uint64_t> peer_ids;
-  for (const auto &p : peers_) peer_ids.push_back(p.first);
-
-  for (uint64_t peer_id : peer_ids) {
-    std::thread([this, peer_id]() {
-        this->send_append_entries_to_peer(peer_id);
-    }).detach();
+  // wake all per-peer replication threads — no new threads spawned
+  for (auto &[pid, rep] : replicators_) {
+    std::lock_guard<std::mutex> rlk(rep->mu);
+    rep->has_work = true;
+    rep->cv.notify_one();
   }
 
   return res;
 }
 
 ProposalResult Raft::propose_sync(const std::string &data) {
-  // TODO: lab 3
   return propose(data);
 }
 
@@ -347,8 +411,9 @@ grpc::Status RaftServiceImpl::AppendEntries(
     grpc::ServerContext* context,
     const raftpb::AppendEntriesRequest* request,
     raftpb::AppendEntriesResponse* response) {
+  (void)context;
 
-  std::lock_guard<std::mutex> lk(raft_->mtx);
+  std::unique_lock<std::mutex> lk(raft_->mtx);
 
   if (request->term() < raft_->current_term) {
     response->set_term(raft_->current_term);
@@ -391,6 +456,8 @@ grpc::Status RaftServiceImpl::AppendEntries(
       raft_->log_.push_back({entry.term(), entry.data()});
     }
   }
+
+  std::vector<ApplyResult> to_apply;
   uint64_t leader_commit = request->leader_commit();
 
   if (leader_commit > raft_->commit_index_) {
@@ -403,13 +470,18 @@ grpc::Status RaftServiceImpl::AppendEntries(
       ar.valid = true;
       ar.index = idx;
       ar.data = raft_->log_[idx].data;
-      raft_->apply(ar);
       raft_->last_applied_ = idx;
+      to_apply.push_back(std::move(ar));
     }
   }
 
   response->set_term(raft_->current_term);
   response->set_success(true);
+
+  lk.unlock();
+  for (auto &ar : to_apply) {
+    raft_->apply(ar);
+  }
   return grpc::Status::OK;
 }
 
@@ -417,7 +489,8 @@ grpc::Status RaftServiceImpl::RequestVote(
     grpc::ServerContext* context,
     const raftpb::RequestVoteRequest* request,
     raftpb::RequestVoteResponse* response) {
-      
+  (void)context;
+
   std::lock_guard<std::mutex> lk(raft_->mtx);
 
   if (request->term() < raft_->current_term) {
