@@ -29,6 +29,9 @@ inline void Raft::start_server() {
       tracing::CreateServerTracingInterceptors());
 #endif
 
+  // TODO: implement RaftService RPC
+  // and register the service.
+  // builder.RegisterService(nullptr); /* replace nullptr with actual gRPC service */
   this->service_ = std::make_unique<RaftServiceImpl>(this);
   builder.RegisterService(this->service_.get());
 
@@ -48,9 +51,13 @@ inline void Raft::stop_server() {
 
 inline void Raft::connect_peers() {
   grpc::ChannelArguments args;
-  args.SetInt(GRPC_ARG_MAX_RECONNECT_BACKOFF_MS, 200);
-  args.SetInt(GRPC_ARG_MIN_RECONNECT_BACKOFF_MS, 50);
-  args.SetInt(GRPC_ARG_INITIAL_RECONNECT_BACKOFF_MS, 50);
+  // Set the maximum backoff time for reconnection attempts (e.g., 200ms)
+  args.SetInt(GRPC_ARG_MAX_RECONNECT_BACKOFF_MS, 200); // 1 second max backoff
+  // Set the minimum backoff time for reconnection attempts (e.g., 50ms)
+  args.SetInt(GRPC_ARG_MIN_RECONNECT_BACKOFF_MS, 50); // 100ms min backoff
+  // Set the initial backoff time for reconnection attempts (e.g., 50ms)
+  args.SetInt(GRPC_ARG_INITIAL_RECONNECT_BACKOFF_MS,
+              50); // 100ms initial backoff
 
   for (const auto &peer_addr : peer_addrs) {
     logger->info("Connecting to peer {} at {}", peer_addr.first,
@@ -61,8 +68,7 @@ inline void Raft::connect_peers() {
         std::make_unique<ByteCountingInterceptorFactory>());
     interceptor_creators.push_back(std::make_unique<NetInterceptorFactory>());
 #ifdef TRACING
-    interceptor_creators.push_back(
-        std::make_unique<tracing::TracingClientInterceptorFactory>());
+    interceptor_creators.push_back(std::make_unique<tracing::TracingClientInterceptorFactory>());
 #endif
     auto channel = CreateCustomChannelWithInterceptors(
         peer_addr.second, grpc::InsecureChannelCredentials(), args,
@@ -76,14 +82,7 @@ inline bool Raft::is_dead() const { return this->dead.load(); }
 
 inline void Raft::kill() {
   this->dead.store(true);
-  // wake replication threads so they can exit their wait loops
-  for (auto &[pid, rep] : replicators_) {
-    {
-      std::lock_guard<std::mutex> lk(rep->mu);
-      rep->has_work = true;
-    }
-    rep->cv.notify_one();
-  }
+  // add your code here if needed.
 }
 
 inline std::unique_ptr<grpc::ClientContext>

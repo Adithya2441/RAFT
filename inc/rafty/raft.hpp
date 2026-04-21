@@ -4,7 +4,6 @@
 #include <functional>
 #include <memory>
 #include <mutex>
-#include <condition_variable>
 #include <string>
 #include <map>
 #include <unordered_map>
@@ -65,15 +64,13 @@ public:
   std::thread main_loop_thread;
 
   // WARN: do not modify the signature
+  // TODO: implement `run`, `propose` and `get_state`
   void run(); /* lab 1 */
   ProposalResult propose(const std::string &data); /* lab 2 */
   State get_state() const; /* lab 1 */
 
   // lab3: sync propose
   ProposalResult propose_sync(const std::string &data);
-
-  // lab3 perf: lock-free lease check (unused currently; kept for flexibility)
-  bool has_read_lease() const;
 
   // WARN: do not modify the signature
   void start_server();
@@ -96,19 +93,6 @@ private:
   void become_follower_locked(uint64_t new_term);
   void become_leader_locked();
 
-  // lab3 perf: per-peer replication thread driven by a condition variable.
-  // Replaces "spawn a std::thread per propose per peer" which exploded
-  // under high concurrency.
-  struct PeerReplicator {
-    std::thread             thread;
-    std::mutex              mu;
-    std::condition_variable cv;
-    bool                    has_work{false};
-  };
-  std::unordered_map<uint64_t, std::unique_ptr<PeerReplicator>> replicators_;
-
-  void replication_loop(uint64_t peer_id);
-  void wake_replicators();  // safe to call with or without mtx held
 
 protected:
   // WARN: do not modify `mtx` and `logger`.
@@ -142,11 +126,9 @@ uint64_t last_applied_ = 0;
 std::unordered_map<uint64_t, uint64_t> next_index_;  
 std::unordered_map<uint64_t, uint64_t> match_index_; 
 
-// lab3: unused lease (kept to avoid churn in header)
-std::atomic<int64_t> lease_expiry_ns_{0};
-
-// lab3 correctness: timestamp of last successful majority ack (ns since epoch).
-// Used to step down a partitioned leader so it can't hold client proposals.
+// lab3: ns-timestamp of last successful majority ack. Used by the main
+// loop to detect partition: if a leader hasn't heard from majority in
+// >200ms, step down so clients rotate to the real leader.
 std::atomic<int64_t> last_majority_ack_ns_{0};
 
 void send_append_entries_to_peer(uint64_t peer_id);

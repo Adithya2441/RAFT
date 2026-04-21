@@ -89,6 +89,7 @@ public:
                    kvpb::KvResponse *response) override {
     (void)context;
 
+    // return cached result if this request was already applied
     {
       std::lock_guard<std::mutex> lk(store_mtx_);
       auto it = client_cache_.find(request->client_id());
@@ -111,6 +112,7 @@ public:
                    kvpb::GetResponse *response) override {
     (void)context;
 
+    // route Get through Raft as well to prevent stale reads
     {
       std::lock_guard<std::mutex> lk(store_mtx_);
       auto it = client_cache_.find(request->client_id());
@@ -121,7 +123,6 @@ public:
       }
     }
 
-    // Route Get through Raft to guarantee linearizability under any partition.
     std::string value;
     auto s = propose_and_wait(
         serialize(OP_GET, request->client_id(), request->seq_num(),
@@ -170,6 +171,9 @@ private:
     std::string value;
   };
 
+  // serialize op into a string to pass to raft_.propose()
+  // format: type|client_id|seq_num|key_len|key|val_len|val
+  // using length-prefixed key/val so they can contain any bytes
   static std::string serialize(char type, uint64_t client_id, uint64_t seq_num,
                                 const std::string &key, const std::string &val) {
     std::string s;
@@ -210,6 +214,7 @@ private:
     return op;
   }
 
+  // result passed from on_apply() to the waiting RPC handler
   struct ApplyOutcome {
     std::string value;
     kvpb::KvStatus status{kvpb::KV_SUCCESS};
@@ -217,6 +222,7 @@ private:
     uint64_t seq_num{0};
   };
 
+  // per-client RIFL cache entry
   struct CachedResult {
     uint64_t seq_num{0};
     std::string value;
@@ -237,9 +243,7 @@ private:
       pending_.emplace(proposal.index, std::move(p));
     }
 
-    // 500ms timeout. Combined with the Raft 400ms partition stepdown,
-    // a partitioned leader fails client RPCs within ~900ms.
-    if (fut.wait_for(std::chrono::milliseconds(500)) == std::future_status::timeout) {
+    if (fut.wait_for(std::chrono::seconds(2)) == std::future_status::timeout) {
       std::lock_guard<std::mutex> lk(pending_mtx_);
       pending_.erase(proposal.index);
       return kvpb::KV_TIMEOUT;
@@ -247,6 +251,7 @@ private:
 
     auto outcome = fut.get();
 
+    // if this slot was taken by a different entry (leadership changed), retry
     if (outcome.client_id != client_id || outcome.seq_num != seq_num)
       return kvpb::KV_TIMEOUT;
 
