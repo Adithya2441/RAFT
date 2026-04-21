@@ -105,6 +105,11 @@ Raft::create_context(uint64_t to) const {
       std::make_unique<grpc::ClientContext>();
   context->AddMetadata("from", std::to_string(this->id));
   context->AddMetadata("to", std::to_string(to));
+  // lab3: 500ms deadline on outgoing RPCs. Ensures replicator threads
+  // can exit promptly during shutdown even if peers are unreachable.
+  // 500ms is 5x the heartbeat interval so healthy RPCs have plenty of time.
+  context->set_deadline(std::chrono::system_clock::now() +
+                        std::chrono::milliseconds(500));
   return context;
 }
 
