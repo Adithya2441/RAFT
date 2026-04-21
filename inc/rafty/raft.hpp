@@ -4,6 +4,7 @@
 #include <functional>
 #include <memory>
 #include <mutex>
+#include <condition_variable>
 #include <string>
 #include <map>
 #include <unordered_map>
@@ -92,6 +93,17 @@ private:
   void start_election_locked();
   void become_follower_locked(uint64_t new_term);
   void become_leader_locked();
+
+  // lab3 perf: per-peer persistent replication thread driven by a CV.
+  struct PeerReplicator {
+    std::thread             thread;
+    std::mutex              mu;
+    std::condition_variable cv;
+    bool                    has_work{false};
+  };
+  std::unordered_map<uint64_t, std::unique_ptr<PeerReplicator>> replicators_;
+  void replication_loop(uint64_t peer_id);
+  void wake_all_replicators();
 
 
 protected:

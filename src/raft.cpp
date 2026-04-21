@@ -41,12 +41,33 @@ Raft::Raft(const Config &config, MessageQueue<ApplyResult> &ready)
   last_applied_ = 0;
 }
 
-Raft::~Raft() { 
-  running = false; // Signal threads to stop
+Raft::~Raft() {
+  // Mark dead and non-running FIRST so any thread that wakes sees the signal.
+  dead.store(true);
+  running = false;
+
+  // Stop incoming gRPC server so in-flight handlers (holding mtx) return.
+  // This must happen BEFORE we try to join any thread that acquires mtx.
+  this->stop_server();
+
+  // Wake replication threads (they're CV-waiting on their per-peer mu)
+  for (auto &[pid, rep] : replicators_) {
+    {
+      std::lock_guard<std::mutex> lk(rep->mu);
+      rep->has_work = true;
+    }
+    rep->cv.notify_one();
+  }
+
+  // Join replication threads
+  for (auto &[pid, rep] : replicators_) {
+    if (rep->thread.joinable()) rep->thread.join();
+  }
+
+  // Join main loop
   if (main_loop_thread.joinable()) {
     main_loop_thread.join();
   }
-  this->stop_server(); 
 }
 
 void Raft::run() {
@@ -61,7 +82,49 @@ void Raft::run() {
 
   last_heartbeat_time = std::chrono::steady_clock::now();
 
+  // lab3 perf: one persistent replication thread per peer. Replaces the
+  // per-propose detached-thread-spawn pattern which didn't scale past ~8
+  // concurrent clients due to raft.mtx contention.
+  for (const auto &[peer_id, _addr] : peer_addrs) {
+    auto rep = std::make_unique<PeerReplicator>();
+    uint64_t pid = peer_id;
+    rep->thread = std::thread([this, pid]() { this->replication_loop(pid); });
+    replicators_[peer_id] = std::move(rep);
+  }
+
   main_loop_thread =std::thread([this]() {this->main_loop(); });
+}
+
+// lab3 perf: replicator thread for a single peer. Waits on CV, sends one
+// AppendEntries per wake. Batches naturally because each RPC picks up
+// whatever entries are in the log at call time.
+void Raft::replication_loop(uint64_t peer_id) {
+  while (!is_dead() && running.load()) {
+    // CV wait on per-peer mutex (NOT raft.mtx)
+    {
+      auto &rep = *replicators_[peer_id];
+      std::unique_lock<std::mutex> lk(rep.mu);
+      rep.cv.wait(lk, [&] {
+        return rep.has_work || is_dead() || !running.load();
+      });
+      if (is_dead() || !running.load()) break;
+      rep.has_work = false;
+    }
+
+    // Send. send_append_entries_to_peer itself checks role==Leader
+    // under mtx and returns fast if we're not leader. No extra lock here.
+    send_append_entries_to_peer(peer_id);
+  }
+}
+
+void Raft::wake_all_replicators() {
+  for (auto &[pid, rep] : replicators_) {
+    {
+      std::lock_guard<std::mutex> lk(rep->mu);
+      rep->has_work = true;
+    }
+    rep->cv.notify_one();
+  }
 }
 
 void Raft::main_loop(){
@@ -203,25 +266,8 @@ void Raft::send_append_entries_to_peer(uint64_t peer_id) {
 }
 
 void Raft::send_heartbeats_locked(){
-  uint64_t term = current_term;
-  uint64_t leader_id = id;
-
-  std::vector<uint64_t> peer_ids;
-  for(const auto &p : peers_){
-    peer_ids.push_back(p.first);
-  }
-
-  for(uint64_t peer_id : peer_ids){
-    
-    std::thread([this, peer_id, term, leader_id]() {
-        {
-          std::lock_guard<std::mutex> lk(this->mtx);
-          if (this->role != Role::Leader) return;
-          if (this->current_term != term) return;
-        }
-        this->send_append_entries_to_peer(peer_id);
-    }).detach();
-  }
+  // lab3 perf: no new threads spawned; just wake the persistent replicators
+  wake_all_replicators();
 }
 
 void Raft::start_election_locked(){
@@ -347,14 +393,8 @@ ProposalResult Raft::propose(const std::string &data) {
   match_index_[id] = new_index;
   next_index_[id] = new_index + 1;
 
-  std::vector<uint64_t> peer_ids;
-  for (const auto &p : peers_) peer_ids.push_back(p.first);
-
-  for (uint64_t peer_id : peer_ids) {
-    std::thread([this, peer_id]() {
-        this->send_append_entries_to_peer(peer_id);
-    }).detach();
-  }
+  // lab3 perf: wake persistent replicators. No threads spawned.
+  wake_all_replicators();
 
   return res;
 }

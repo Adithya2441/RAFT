@@ -82,7 +82,21 @@ inline bool Raft::is_dead() const { return this->dead.load(); }
 
 inline void Raft::kill() {
   this->dead.store(true);
-  // add your code here if needed.
+
+  // Stop the incoming gRPC server FIRST so that any in-flight handlers
+  // (which hold mtx) can return and won't block our destructor's join.
+  if (this->server_) {
+    this->server_->Shutdown();
+  }
+
+  // Wake replication threads so they observe is_dead() and exit
+  for (auto &[pid, rep] : replicators_) {
+    {
+      std::lock_guard<std::mutex> lk(rep->mu);
+      rep->has_work = true;
+    }
+    rep->cv.notify_one();
+  }
 }
 
 inline std::unique_ptr<grpc::ClientContext>
