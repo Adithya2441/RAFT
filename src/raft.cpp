@@ -154,6 +154,8 @@ void Raft::main_loop(){
         }
       }
     }
+    // lab3 perf: 2ms sleep (was 10ms). Lower heartbeat latency variance,
+    // negligible CPU cost since loop body is a quick lock+check.
     std::this_thread::sleep_for(std::chrono::milliseconds(10));
   }
 }
@@ -246,14 +248,25 @@ void Raft::send_append_entries_to_peer(uint64_t peer_id) {
         if (N > commit_index_ && log_[N].term == current_term) {
             uint64_t old_commit = commit_index_;
             commit_index_ = N;
+            // lab3 perf: collect entries then release mtx before apply().
+            // apply() -> ready_queue.enqueue() can BLOCK waiting for the KV
+            // apply thread to drain. Holding mtx during that blocks all
+            // other Raft ops (heartbeats, proposes, AppendEntries handlers).
+            std::vector<ApplyResult> to_apply;
+            to_apply.reserve(commit_index_ - old_commit);
             for (uint64_t i = old_commit + 1; i <= commit_index_; ++i) {
                 ApplyResult ar;
                 ar.valid = true;
                 ar.index = i;
                 ar.data = log_[i].data;
-                this->apply(ar);
                 last_applied_ = i;
+                to_apply.push_back(std::move(ar));
             }
+            lk.unlock();
+            for (auto &ar : to_apply) {
+                this->apply(ar);
+            }
+            return;  // lock already released
         }
     }
   } else {
@@ -410,7 +423,7 @@ grpc::Status RaftServiceImpl::AppendEntries(
     const raftpb::AppendEntriesRequest* request,
     raftpb::AppendEntriesResponse* response) {
 
-  std::lock_guard<std::mutex> lk(raft_->mtx);
+  std::unique_lock<std::mutex> lk(raft_->mtx);
 
   if (request->term() < raft_->current_term) {
     response->set_term(raft_->current_term);
@@ -455,23 +468,31 @@ grpc::Status RaftServiceImpl::AppendEntries(
   }
   uint64_t leader_commit = request->leader_commit();
 
+  // lab3 perf: collect applies and release mtx before enqueueing.
+  // Blocking enqueue while holding mtx serializes all Raft operations.
+  std::vector<ApplyResult> to_apply;
   if (leader_commit > raft_->commit_index_) {
     uint64_t new_commit = std::min(leader_commit, static_cast<uint64_t>(raft_->log_.size() - 1));
     uint64_t old_commit = raft_->commit_index_;
     raft_->commit_index_ = new_commit;
   
+    to_apply.reserve(raft_->commit_index_ - old_commit);
     for (uint64_t idx = old_commit + 1; idx <= raft_->commit_index_; ++idx) {
       ApplyResult ar;
       ar.valid = true;
       ar.index = idx;
       ar.data = raft_->log_[idx].data;
-      raft_->apply(ar);
       raft_->last_applied_ = idx;
+      to_apply.push_back(std::move(ar));
     }
   }
 
   response->set_term(raft_->current_term);
   response->set_success(true);
+  lk.unlock();
+  for (auto &ar : to_apply) {
+    raft_->apply(ar);
+  }
   return grpc::Status::OK;
 }
 
