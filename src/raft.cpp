@@ -246,14 +246,23 @@ void Raft::send_append_entries_to_peer(uint64_t peer_id) {
         if (N > commit_index_ && log_[N].term == current_term) {
             uint64_t old_commit = commit_index_;
             commit_index_ = N;
+            // Collect entries before releasing the lock so log_ isn't modified
+            // under us, then enqueue outside the lock to avoid blocking here
+            // while holding raft.mtx (enqueue is a blocking rendezvous).
+            std::vector<ApplyResult> to_apply;
             for (uint64_t i = old_commit + 1; i <= commit_index_; ++i) {
                 ApplyResult ar;
                 ar.valid = true;
                 ar.index = i;
                 ar.data = log_[i].data;
-                this->apply(ar);
-                last_applied_ = i;
+                to_apply.push_back(std::move(ar));
             }
+            lk.unlock();
+            for (auto &ar : to_apply) {
+                this->apply(ar);
+                last_applied_ = ar.index;
+            }
+            return;
         }
     }
   } else {
@@ -410,68 +419,80 @@ grpc::Status RaftServiceImpl::AppendEntries(
     const raftpb::AppendEntriesRequest* request,
     raftpb::AppendEntriesResponse* response) {
 
-  std::lock_guard<std::mutex> lk(raft_->mtx);
+  // Collect any entries to apply so we can release raft.mtx before calling
+  // apply() — apply() → enqueue() is a blocking rendezvous and holding
+  // raft.mtx during it serialises all Raft RPCs behind the KV apply thread.
+  std::vector<ApplyResult> to_apply;
 
-  if (request->term() < raft_->current_term) {
-    response->set_term(raft_->current_term);
-    response->set_success(false);
-    return grpc::Status::OK;
-  }
+  {
+    std::lock_guard<std::mutex> lk(raft_->mtx);
 
-  if (request->term() > raft_->current_term || raft_->role != Raft::Role::Follower) {
-    raft_->become_follower_locked(request->term());
-  }
-
-  raft_->last_heartbeat_time = std::chrono::steady_clock::now();
-
-  uint64_t prev_index = request->prev_log_index();
-  uint64_t prev_term = request->prev_log_term();
-
-  if (prev_index >= raft_->log_.size()) {
-    response->set_term(raft_->current_term);
-    response->set_success(false);
-    return grpc::Status::OK;
-  }
-
-  if (prev_index > 0) {
-    if (raft_->log_.size() <= prev_index || raft_->log_[prev_index].term != prev_term) {
+    if (request->term() < raft_->current_term) {
       response->set_term(raft_->current_term);
       response->set_success(false);
       return grpc::Status::OK;
     }
+
+    if (request->term() > raft_->current_term || raft_->role != Raft::Role::Follower) {
+      raft_->become_follower_locked(request->term());
+    }
+
+    raft_->last_heartbeat_time = std::chrono::steady_clock::now();
+
+    uint64_t prev_index = request->prev_log_index();
+    uint64_t prev_term = request->prev_log_term();
+
+    if (prev_index >= raft_->log_.size()) {
+      response->set_term(raft_->current_term);
+      response->set_success(false);
+      return grpc::Status::OK;
+    }
+
+    if (prev_index > 0) {
+      if (raft_->log_.size() <= prev_index || raft_->log_[prev_index].term != prev_term) {
+        response->set_term(raft_->current_term);
+        response->set_success(false);
+        return grpc::Status::OK;
+      }
+    }
+
+    auto entries_size = request->entries_size();
+    for (int i = 0; i < entries_size; ++i) {
+      const auto &entry = request->entries(i);
+      uint64_t target_index = prev_index + 1 + i;
+
+      if (target_index < raft_->log_.size() && raft_->log_[target_index].term != entry.term()) {
+        raft_->log_.resize(target_index);
+      }
+      if (target_index >= raft_->log_.size()) {
+        raft_->log_.push_back({entry.term(), entry.data()});
+      }
+    }
+
+    uint64_t leader_commit = request->leader_commit();
+    if (leader_commit > raft_->commit_index_) {
+      uint64_t new_commit = std::min(leader_commit, static_cast<uint64_t>(raft_->log_.size() - 1));
+      uint64_t old_commit = raft_->commit_index_;
+      raft_->commit_index_ = new_commit;
+
+      for (uint64_t idx = old_commit + 1; idx <= raft_->commit_index_; ++idx) {
+        ApplyResult ar;
+        ar.valid = true;
+        ar.index = idx;
+        ar.data = raft_->log_[idx].data;
+        to_apply.push_back(std::move(ar));
+      }
+    }
+
+    response->set_term(raft_->current_term);
+    response->set_success(true);
+  } // raft.mtx released here
+
+  for (auto &ar : to_apply) {
+    raft_->apply(ar);
+    raft_->last_applied_ = ar.index;
   }
 
-  auto entries_size = request->entries_size();
-  for (int i = 0; i < entries_size; ++i) {
-    const auto &entry = request->entries(i);
-    uint64_t target_index = prev_index + 1 + i;
-
-    if (target_index < raft_->log_.size() && raft_->log_[target_index].term != entry.term()) {
-      raft_->log_.resize(target_index);
-    }
-    if (target_index >= raft_->log_.size()) {
-      raft_->log_.push_back({entry.term(), entry.data()});
-    }
-  }
-  uint64_t leader_commit = request->leader_commit();
-
-  if (leader_commit > raft_->commit_index_) {
-    uint64_t new_commit = std::min(leader_commit, static_cast<uint64_t>(raft_->log_.size() - 1));
-    uint64_t old_commit = raft_->commit_index_;
-    raft_->commit_index_ = new_commit;
-  
-    for (uint64_t idx = old_commit + 1; idx <= raft_->commit_index_; ++idx) {
-      ApplyResult ar;
-      ar.valid = true;
-      ar.index = idx;
-      ar.data = raft_->log_[idx].data;
-      raft_->apply(ar);
-      raft_->last_applied_ = idx;
-    }
-  }
-
-  response->set_term(raft_->current_term);
-  response->set_success(true);
   return grpc::Status::OK;
 }
 
