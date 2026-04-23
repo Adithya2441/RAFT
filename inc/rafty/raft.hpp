@@ -73,6 +73,20 @@ public:
   // lab3: sync propose
   ProposalResult propose_sync(const std::string &data);
 
+  // lab3 perf: returns true iff we are currently leader AND our last
+  // majority ack is within 250ms (< min election timeout of 300ms).
+  // Safe for local reads: no new leader can commit entries while the lease holds.
+  // Lock-free: uses atomic is_leader_ and ready_for_lease_reads_ so Gets
+  // never contend on raft.mtx.
+  bool lease_read_ok() const {
+    if (!is_leader_.load(std::memory_order_acquire)) return false;
+    if (!ready_for_lease_reads_.load(std::memory_order_acquire)) return false;
+    auto now_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
+        std::chrono::steady_clock::now().time_since_epoch()).count();
+    int64_t last_ack = last_majority_ack_ns_.load(std::memory_order_acquire);
+    return last_ack > 0 && (now_ns - last_ack) < 250'000'000LL;
+  }
+
   // WARN: do not modify the signature
   void start_server();
   void stop_server();
@@ -142,6 +156,14 @@ std::unordered_map<uint64_t, uint64_t> match_index_;
 // loop to detect partition: if a leader hasn't heard from majority in
 // >200ms, step down so clients rotate to the real leader.
 std::atomic<int64_t> last_majority_ack_ns_{0};
+
+// Atomics kept in sync with role, used by lease_read_ok() without mtx.
+std::atomic<bool> is_leader_{false};
+// True once we've committed at least one entry in the current term
+// (after the no-op we push on leader election). Required for safe
+// lease reads: until the no-op commits, committed entries from prior
+// terms may not yet be applied to the KV store.
+std::atomic<bool> ready_for_lease_reads_{false};
 
 void send_append_entries_to_peer(uint64_t peer_id);
 };

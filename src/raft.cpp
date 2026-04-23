@@ -246,6 +246,7 @@ void Raft::send_append_entries_to_peer(uint64_t peer_id) {
         if (N > commit_index_ && log_[N].term == current_term) {
             uint64_t old_commit = commit_index_;
             commit_index_ = N;
+            ready_for_lease_reads_.store(true, std::memory_order_release);
             // Collect entries before releasing the lock so log_ isn't modified
             // under us, then enqueue outside the lock to avoid blocking here
             // while holding raft.mtx (enqueue is a blocking rendezvous).
@@ -284,6 +285,8 @@ void Raft::start_election_locked(){
 
   current_term += 1;
   role = Role::Candidate;
+  is_leader_.store(false, std::memory_order_release);
+  ready_for_lease_reads_.store(false, std::memory_order_release);
   voted_for = static_cast<int>(id);
 
   static std::mt19937 rng(std::random_device{}());
@@ -349,11 +352,15 @@ void Raft::become_follower_locked(uint64_t new_term) {
   role = Role::Follower;
   voted_for = -1;
   last_heartbeat_time = std::chrono::steady_clock::now();
+  is_leader_.store(false, std::memory_order_release);
+  ready_for_lease_reads_.store(false, std::memory_order_release);
 }
 
 void Raft::become_leader_locked(){
   role = Role::Leader;
   last_heartbeat_time = std::chrono::steady_clock::now();
+  is_leader_.store(true, std::memory_order_release);
+  ready_for_lease_reads_.store(false, std::memory_order_release);
 
   // lab3: seed the ack timestamp so we don't immediately step down before
   // we've had a chance to send any AppendEntries.
@@ -366,6 +373,14 @@ void Raft::become_leader_locked(){
     next_index_[p.first] = last_log_index + 1;
     match_index_[p.first] = 0;
   }
+
+  // Push a no-op entry in the new term. Committing it forces all entries
+  // from previous terms to also be committed and applied (Raft §5.4.2).
+  // Until this no-op commits, lease reads are disabled (ready_for_lease_reads_=false).
+  log_.push_back({current_term, ""});
+  uint64_t noop_index = log_.size() - 1;
+  match_index_[id] = noop_index;
+  next_index_[id] = noop_index + 1;
 }
 
 State Raft::get_state() const {

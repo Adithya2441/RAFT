@@ -33,6 +33,7 @@ public:
   // -----------------------------------------------------------------
   void on_apply(const rafty::ApplyResult &result) {
     if (!result.valid) return;
+    if (result.data.empty()) return; // no-op entry from leader election
 
     Op op;
     try {
@@ -112,7 +113,7 @@ public:
                    kvpb::GetResponse *response) override {
     (void)context;
 
-    // route Get through Raft as well to prevent stale reads
+    // RIFL cache check
     {
       std::lock_guard<std::mutex> lk(store_mtx_);
       auto it = client_cache_.find(request->client_id());
@@ -121,6 +122,26 @@ public:
         response->set_value(it->second.value);
         return grpc::Status::OK;
       }
+    }
+
+    // Lease read: leader + fresh majority ack (<250ms) → serve locally.
+    // Safety: 250ms lease < 300ms min election timeout, so no new leader
+    // can have been elected and committed new entries during the lease window.
+    if (raft_.lease_read_ok()) {
+      std::lock_guard<std::mutex> lk(store_mtx_);
+      // re-check cache under lock (another thread may have populated it)
+      auto it = client_cache_.find(request->client_id());
+      if (it != client_cache_.end() && it->second.seq_num == request->seq_num()) {
+        response->set_status(it->second.status);
+        response->set_value(it->second.value);
+        return grpc::Status::OK;
+      }
+      auto kit = store_.find(request->key());
+      std::string value = (kit != store_.end()) ? kit->second : "";
+      client_cache_[request->client_id()] = {request->seq_num(), value, kvpb::KV_SUCCESS};
+      response->set_status(kvpb::KV_SUCCESS);
+      response->set_value(value);
+      return grpc::Status::OK;
     }
 
     std::string value;
